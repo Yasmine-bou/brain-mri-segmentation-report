@@ -1,0 +1,558 @@
+\documentclass[10pt,conference,compsocconf]{IEEEtran}
+
+\usepackage{hyperref}
+\usepackage{graphicx}	% For figure environment
+
+
+\begin{document}
+
+\title{From Womb to Infancy:
+Evaluating Self-Supervised 3D Representations
+for Brain MRI Segmentation}
+
+\author{
+    Yasmine Bouattour, Gwen, Flo\\ % TODO: replace with complete author names
+    \textit{School of Computer and Communication Sciences}\\
+    \textit{\'Ecole Polytechnique F\'ed\'erale de Lausanne (EPFL)}\\
+    Lausanne, Switzerland
+}
+
+\maketitle
+
+\begin{abstract}
+% TODO: Write the abstract after the final results are available.
+% Summarize the problem, comparison, quantitative findings,
+% and main conclusion in approximately 100--150 words.
+\end{abstract}
+
+
+\section{Introduction}
+
+The earliest stages of brain development offer a valuable
+opportunity to study neurological abnormalities before and
+shortly after birth. Magnetic resonance imaging (MRI)
+provides detailed views of the developing brain, while
+accurate segmentation enables quantitative analysis of
+brain structures and may support the investigation of
+developmental disorders \cite{makropoulos2018review}.
+
+However, fetal and infant brain MRI segmentation remains
+challenging. Rapid anatomical development and changing
+image characteristics make these scans substantially
+different from adult brain MRI. Moreover, obtaining
+expert-annotated medical images is expensive and
+time-consuming, limiting the availability of labeled
+training data \cite{makropoulos2018review,payette2021feta,feczko2025bobs}.
+
+Self-supervised learning (SSL) offers a promising
+approach by learning representations from unlabeled
+images. Wald et al. \cite{wald2025openmind} investigated
+3D medical image pretraining using the OpenMind framework.
+Building on this work, Gordaliza et al.
+\cite{gordaliza2026brainfm} introduced pretrained brain
+MRI models, including a ResEncL model developed for the
+SSL3D challenge.
+
+In this work, we investigate whether these pretrained
+representations improve fetal and infant brain MRI
+segmentation. Using FeTA and BOBs, we compare two
+identical frozen ResEncL encoders: one initialized with
+SSL3D-pretrained weights and the other randomly
+initialized. Our planned evaluation pairs each encoder with the same
+trainable decoder architecture and uses matched
+experimental conditions. This comparison aims to
+isolate and quantify the contribution of SSL pretraining
+to segmentation performance.
+
+
+\section{Models and Methods}
+
+\subsection{Datasets}
+
+We used two brain MRI datasets made available to our project by
+the Medical Image Analysis Laboratory (MIAL), covering different
+stages of early brain development:
+FeTA (fetal MRI) and BOBs (infant MRI). As an initial step,
+we explored both datasets in separate Jupyter notebooks
+to understand their structure, visualize the scans and
+segmentation masks, and identify potential challenges.
+
+\textbf{FeTA} \cite{payette2021feta} contains 80 T2-weighted fetal brain MRI
+volumes, each paired with a segmentation mask covering
+seven brain tissue classes, including grey matter,
+white matter and cerebrospinal fluid. The scans were
+reconstructed using two methods, MIAL and IRTK, with
+40 subjects each. In the provided data, volumes have dimensions
+of $256^3$, but we observed differences in voxel spacing
+and orientation between the two reconstruction groups.
+The subjects also cover different stages of fetal
+development, from 20 to 34.8 gestational weeks.
+
+\textbf{BOBs} \cite{feczko2025bobs} contains 71 imaging sessions from 51
+infants aged 1 to 9.4 months. Each session includes
+T1-weighted and T2-weighted MRI volumes together with
+a BOBs9 segmentation mask. For our experiments, we use
+the T2-weighted modality. Unlike FeTA, the provided
+BOBs volumes share a common resolution of 0.75 mm,
+RAS orientation and dimensions of $256^3$. Some infants
+were scanned multiple times, which is important to
+consider when splitting the data to avoid information
+leakage.
+
+Our exploratory analysis showed that both datasets
+have consistent MRI--segmentation pairs and passed
+basic numerical quality checks. However, we also
+observed substantial differences in MRI intensities
+and strong class imbalance, with background accounting
+for around 90\% of voxels in both datasets. These
+observations are important when choosing the
+preprocessing pipeline and evaluating segmentation
+performance.
+
+
+\subsection{Data Preprocessing}
+
+We first created fixed, reproducible train, validation,
+and test splits for both datasets. To avoid data leakage,
+splitting was performed at the subject level rather than
+at the MRI session level.
+
+For \textbf{FeTA}, the 80 subjects were divided into
+48 training, 16 validation, and 16 test cases (60/20/20).
+We stratified by gestational age using four intervals:
+[20,24), [24,28), [28,32), and [32,36) weeks.
+We selected random seed 367 based on metadata balance,
+obtaining similar distributions of gestational age,
+pathology, and reconstruction methods (MIAL/IRTK)
+across splits.
+
+For \textbf{BOBs}, the 51 participants were divided into
+31 training, 10 validation, and 10 test participants,
+corresponding to 42, 15, and 14 MRI sessions.
+Since some infants had repeated scans, all sessions
+from the same participant were assigned to the same
+split. Stratification used age at the first MRI,
+grouped into [1,4), [4,7), and [7,10) months.
+Seed 559 was selected to balance age and sex
+distributions across the splits. Both procedures
+used only dataset metadata, not model performance.
+
+We then converted both datasets to the nnU-Net format
+\cite{isensee2021nnunet}.
+The original T2-weighted MRI volumes were preserved,
+while segmentation masks were adapted to the required
+label representation. FeTA labels (0--7) were kept
+unchanged and stored as uint8 instead of float32;
+BOBs labels were remapped to consecutive values 0--7.
+Training, validation, and test cases were stored
+separately.
+
+Before conversion, we checked MRI--mask pairing,
+spatial dimensions, affine compatibility, valid
+segmentation labels, and numerical integrity.
+We also verified split independence, expected case
+counts, and unique identifiers.
+
+Finally, we used the SSL3D-compatible nnU-Net
+preprocessing pipeline \cite{gordaliza2026brainfm,brainfmgithub} with the 3D full-resolution
+configuration. The preprocessing plans specify spatial resampling and
+Z-score intensity normalization. FeTA was configured
+with isotropic 1 mm voxel spacing. Importantly,
+validation and test scans were processed using the
+existing training-derived preprocessing plans,
+without recomputing dataset fingerprints or
+experiment plans.
+
+The resulting preprocessed volumes and segmentation
+masks were saved in compressed format and loaded
+through a custom PyTorch Dataset, which supports
+aligned 3D patch extraction and additional checks
+before training.
+
+
+
+\subsection{Model Architecture}
+
+We compare three 3D encoder--decoder networks for
+brain tissue segmentation (Fig.~\ref{fig:pipeline}).
+For each MRI patch, the input is
+$X \in \mathbb{R}^{1 \times D \times H \times W}$,
+where the single channel contains T2-weighted MRI
+intensities. Each network outputs
+$Z \in \mathbb{R}^{8 \times D \times H \times W}$,
+containing eight class logits per voxel (background
+and seven tissue classes). The predicted label is
+$\hat{Y}_{d,h,w}=\arg\max_{c} Z_{c,d,h,w}$.
+
+\noindent\textbf{Model A: 3D U-Net from scratch.}
+Our baseline is a classical 3D U-Net inspired by
+nnU-Net \cite{isensee2021nnunet}, implemented
+using 3D convolutional blocks.
+The encoder progressively downsamples the input,
+reducing spatial resolution while increasing the
+number of feature channels. Each convolution
+learns local spatial patterns, from image
+intensities and boundaries to more complex
+anatomical structures.
+
+The decoder progressively upsamples these features
+to recover the original image resolution.
+Skip connections concatenate encoder features
+with decoder features at corresponding resolutions,
+preserving fine spatial details.
+A final convolution produces eight class logits
+per voxel. Both encoder and decoder are randomly
+initialized and trained end-to-end, with
+approximately 16.5 million trainable parameters.
+
+\noindent\textbf{Model B: Random frozen ResEncL.}
+We use the 3D ResEncL architecture adopted by
+Gordaliza et al. \cite{gordaliza2026brainfm}.
+Unlike Model A, its encoder uses residual
+convolutional blocks, where shortcut connections
+help propagate information between layers
+\cite{he2016resnet}.
+The encoder produces six feature maps
+$\{F_1,\ldots,F_6\}$ at different spatial
+resolutions, capturing both local details
+and larger-scale anatomical context.
+
+The encoder's approximately 90.3 million weights
+are randomly initialized and kept frozen.
+A trainable ResEncL decoder receives the six
+feature maps, progressively upsamples them,
+and combines them through skip connections
+to produce the segmentation logits.
+Only its approximately 12.1 million decoder
+parameters are optimized.
+This model measures the performance achievable
+from fixed random representations.
+
+\noindent\textbf{Model C: SSL3D-pretrained ResEncL.}
+Model C uses exactly the same ResEncL encoder
+and decoder architecture as Model B.
+However, its encoder is initialized using
+SSL3D-pretrained weights from Gordaliza et al.
+\cite{gordaliza2026brainfm}, rather than
+random initialization.
+
+The pretrained encoder remains frozen and
+produces the same six levels of feature maps.
+The decoder is randomly initialized using the
+same seed and trained with the same procedure
+as Model B. Thus, the only controlled difference
+between B and C is the encoder initialization,
+allowing us to evaluate the contribution of
+self-supervised pretrained representations.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]
+    {pipeline_overview.png}
+    \caption{The three segmentation models:
+    (A) fully trainable 3D U-Net;
+    (B) frozen randomly initialized ResEncL encoder
+    with a trainable decoder;
+    (C) the same architecture with an
+    SSL3D-pretrained frozen encoder.}
+    \label{fig:pipeline}
+\end{figure}
+
+
+
+
+\subsection{Experimental Protocol}
+
+\noindent\textbf{Training setup.}
+All models were trained using the same subject-disjoint
+training, validation, and test splits. FeTA contains
+48/16/16 volumes, while BOBs contains 42/15/14
+sessions, respectively.
+
+Each model was trained for 100 epochs, with
+250 randomly sampled 3D patches per epoch and
+a batch size of one. We used cubic patches of
+$160^3$ voxels for the main experiments and
+additional $128^3$ experiments on FeTA to
+investigate the effect of patch size.
+
+During training, patches were sampled with a
+probability of 0.33 of being centered on a
+foreground voxel. We applied nnU-Net-style
+data augmentation to improve robustness.
+
+\noindent\textbf{Optimization.}
+The training objective combines soft Dice loss
+and cross-entropy loss:
+\begin{equation}
+    \mathcal{L}
+    = \mathcal{L}_{\mathrm{Dice}}
+    + \mathcal{L}_{\mathrm{CE}}.
+\end{equation}
+Cross-entropy encourages correct voxel-wise
+classification, while Dice loss directly
+encourages overlap between predicted and
+ground-truth tissue regions.
+
+We used the AdamW optimizer with an initial
+learning rate of $10^{-4}$ and weight decay
+of $3\times10^{-5}$. The learning rate was
+decreased using a polynomial schedule:
+\begin{equation}
+    \eta_t = \eta_0
+    \left(1-\frac{t}{T}\right)^{0.9},
+\end{equation}
+where $t$ is the current optimization step
+and $T$ is the total number of steps.
+Training used mixed precision and gradient
+clipping with a maximum norm of 12.
+
+For Model A, all network parameters were
+optimized. For Models B and C, the encoders
+were frozen and only their decoders were trained.
+Models B and C used the same decoder
+initialization seed and training procedure;
+their encoder initialization was the only
+controlled difference.
+
+\noindent\textbf{Validation and model selection.}
+Every 10 epochs, we evaluated each model
+on the full validation volumes using
+sliding-window inference with 50\% overlap.
+This reconstructs full-volume segmentations
+from overlapping 3D patches.
+
+We selected the checkpoint achieving the
+highest mean foreground Dice score on
+the validation set, excluding background.
+The selected checkpoint was saved for
+subsequent evaluation.
+
+\noindent\textbf{Test evaluation.}
+Final performance was measured on the
+held-out test set, which was not used
+for training or checkpoint selection.
+We report the Dice similarity coefficient
+(DSC) and the 95th-percentile Hausdorff
+distance (HD95) for the seven foreground
+tissue classes.
+
+Dice measures the overlap between predicted
+and ground-truth regions:
+\begin{equation}
+    \mathrm{DSC}(P,G)
+    = \frac{2|P\cap G|}{|P|+|G|},
+\end{equation}
+where $P$ and $G$ denote the predicted
+and ground-truth voxel sets.
+Higher Dice is better, whereas lower
+HD95 indicates better agreement
+between segmentation boundaries.
+
+
+
+% ==========================================
+% 3. RESULTS
+% ==========================================
+
+\section{Results}
+
+\subsection{Quantitative Results}
+
+% Compare SSL3D-pretrained and randomly initialized
+% encoders on FeTA and BOBs.
+%
+% Include:
+% - Segmentation performance (Dice score)
+% - Results for each dataset
+% - Mean and standard deviation
+% - Comparison with the baseline
+% - Performance improvement or degradation
+
+
+\subsection{Qualitative Results}
+
+% Include examples of predicted segmentation masks.
+% Compare:
+% - Ground truth
+% - Random encoder predictions
+% - SSL3D-pretrained encoder predictions
+%
+% Discuss visible differences and segmentation errors.
+
+
+% ==========================================
+% 4. DISCUSSION
+% ==========================================
+
+\section{Discussion}
+
+% Interpret the experimental findings.
+%
+% Questions to address:
+% - Does SSL3D pretraining improve segmentation?
+% - Are the improvements consistent across FeTA and BOBs?
+% - Which brain structures are better segmented?
+% - What are the limitations of our approach?
+% - What might explain the observed differences?
+
+
+% ==========================================
+% 5. SUMMARY
+% ==========================================
+
+\section{Summary}
+
+% Briefly summarize:
+% - The research question
+% - The proposed experimental comparison
+% - The main quantitative findings
+% - The conclusions about SSL3D pretraining
+%
+% Keep this section short (one paragraph).
+
+
+% ==========================================
+% ETHICAL RISKS
+% Outside the 4-page main report limit
+% ==========================================
+
+
+\section*{Ethical Risks}
+
+During this project, we considered several ethical
+risks related to medical image segmentation.
+First, incorrect segmentations could lead to
+misleading measurements of brain structures.
+However, our models are developed for research
+purposes and are not intended to replace
+radiologists. Any future clinical use would
+require careful validation and expert supervision.
+We also considered patient privacy. Since the
+datasets were provided to us in de-identified
+form, the risk of exposing identifiable medical
+information was reduced, although not
+completely eliminated.
+
+The main ethical risk we identified is
+\textbf{unequal segmentation performance across
+patient groups}. Our datasets are relatively
+small, with only 80 fetal subjects in FeTA
+and 51 infant participants in BOBs.
+As highlighted in fairness research
+\cite{barocas2023fairness}, good average performance can hide substantially
+worse results for underrepresented groups.
+In our case, segmentation accuracy may vary
+with gestational age, infant age, pathology,
+or MRI reconstruction method. This could
+particularly affect patients belonging to
+groups for which the model achieves lower
+segmentation scores. If such models were
+used in medical research or clinical settings,
+these disparities could lead to less reliable
+brain measurements for certain patients,
+potentially affecting their families,
+radiologists, and researchers relying on
+the predicted segmentations. The potential
+impact could be serious in clinical use,
+although its actual likelihood remains
+uncertain without subgroup evaluation.
+
+We first evaluated this risk by exploring
+the demographic and acquisition characteristics
+of both datasets. We found that their limited
+sizes made it difficult to balance all relevant
+variables simultaneously. To address this,
+we created reproducible, subject-level splits,
+stratifying FeTA by gestational age and BOBs
+by age at the first scan. We selected seeds
+367 and 559 based on metadata distributions,
+also checking pathology and reconstruction
+balance for FeTA, and sex and session
+distributions for BOBs. This reduces
+imbalances between evaluation subsets,
+but does not guarantee equal model performance.
+
+% TODO: Complete after experimental evaluation (do not invent results).
+% Report subgroup Dice scores and disparities:
+% - FeTA: gestational age groups
+% - FeTA: healthy vs. pathological subjects
+% - FeTA: MIAL vs. IRTK reconstruction
+% - BOBs: infant age groups
+% - BOBs: sex, if sample sizes permit
+%
+% Add actual results:
+% Mean Dice by group: [...]
+% Largest observed performance gap: [...]
+%
+% Discuss whether these results reveal a disparity,
+% and whether further mitigation is needed.
+% Possible limitations: small subgroup sizes,
+% limited external validation, and insufficient
+% data to ensure reliable performance for all groups.
+
+
+
+% ==========================================
+% REFERENCES
+% ==========================================
+
+
+\section*{Acknowledgements}
+
+We thank Prof. Meritxell
+Bach Cuadra for the opportunity to work
+on this project. We are grateful to
+Daniela Correa Orozco and Busra Bulut for their
+valuable guidance, support, and feedback throughout
+the project. We also thank Pedro M. Gordaliza and his collaborators
+for developing and sharing the pretrained brain MRI
+models used in this study.
+
+
+\bibliographystyle{IEEEtran}
+\bibliography{literature}
+
+
+% ==========================================
+% APPENDIX
+% ==========================================
+
+\appendix
+
+
+\section{Use of AI Tools}
+
+We used ChatGPT (OpenAI) as a supporting tool
+throughout the project, mainly to improve our
+understanding, organization, and documentation
+of the work.
+
+In particular, we used it to better understand
+the ResEncL and ResUNet architectures, clarify
+technical concepts related to self-supervised
+learning, and discuss our experimental approach.
+It also helped us become familiar with the EPFL
+computing infrastructure, including the SCITAS
+clusters, and understand how to configure and
+run our experiments in these environments.
+
+We also used AI assistance to improve code
+readability by adding documentation and comments,
+organizing our repository, and making our scripts
+easier to understand and maintain.
+
+Finally, we used ChatGPT to discuss and refine the
+organization of our report and improve the clarity
+of our writing.
+
+All AI-generated suggestions were reviewed by
+the authors, who remain fully responsible for
+the implementation, experimental results, and
+scientific conclusions presented in this work.
+
+
+
+
+
+\end{document}
